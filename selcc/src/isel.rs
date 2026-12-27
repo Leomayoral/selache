@@ -140,6 +140,14 @@ pub fn select_with_name(
 
     let mut reloads: Vec<crate::gra::Reload> = Vec::new();
     let far_counts = FarCounts::new(ir);
+    let real_uses: crate::det_hash::HashSet<VReg> = if crate::switches::off("dead_frame_addr") {
+        crate::det_hash::HashSet::default()
+    } else {
+        ir.iter()
+            .filter(|op| !matches!(op, IrOp::KeepAlive(_)))
+            .flat_map(crate::ir_opt::source_vregs)
+            .collect()
+    };
     // Where the instructions of the operation before began.
     let mut op_start = 0usize;
     for (ir_idx, op) in ir.iter().enumerate() {
@@ -2305,6 +2313,11 @@ pub fn select_with_name(
             }
 
             IrOp::FrameAddr(dst, offset) => {
+                if !crate::switches::off("dead_frame_addr") && !real_uses.contains(dst) {
+                    // Anchored only by KeepAlive to mark a volatile frame slot
+                    // escaped through IR passes; nothing reads the address.
+                    continue;
+                }
                 // Compute absolute address of a frame slot: dst = I6 + offset.
                 // Temporarily modify I6 by the frame-relative offset, transfer
                 // the adjusted I6 value into the destination data register,
@@ -5137,6 +5150,30 @@ mod tests {
         let result = select(&ir);
         let kinds: Vec<bool> = result.instrs.iter().map(|m| matches!(m.instr, Instruction::Nop)).collect();
         assert_eq!(&kinds[..4], &[false, true, false, true], "{:?}", result.instrs);
+    }
+
+    #[test]
+    fn keep_alive_only_frame_addr_emits_no_instructions() {
+        let ir = vec![IrOp::FrameAddr(3, 1), IrOp::KeepAlive(3), IrOp::Ret(None)];
+        let result = select(&ir);
+        assert!(
+            !result.instrs.iter().any(|m| matches!(m.instr, Instruction::Modify { .. })),
+            "dead FrameAddr should emit no Modify: {:?}",
+            result.instrs
+        );
+        let with_off = crate::switches::with_off("dead_frame_addr", || select(&ir));
+        assert!(
+            with_off.instrs.iter().any(|m| matches!(m.instr, Instruction::Modify { .. })),
+            "SELCC_NO=dead_frame_addr should keep Modify: {:?}",
+            with_off.instrs
+        );
+        let live_ir = vec![IrOp::FrameAddr(3, 1), IrOp::KeepAlive(3), IrOp::Load(4, 3, 0), IrOp::Ret(Some(4))];
+        let live = select(&live_ir);
+        assert!(
+            live.instrs.iter().any(|m| matches!(m.instr, Instruction::Modify { .. })),
+            "live FrameAddr must still emit Modify: {:?}",
+            live.instrs
+        );
     }
 
     #[test]

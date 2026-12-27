@@ -6,6 +6,8 @@
 /* @expect 0x0 */
 /* @exp_ticks 0x919 */
 /* @sim_err 373 */
+/* @max_ticks 18000 */
+/* @slow_without dead_frame_addr */
 
 #include <stdlib.h>
 
