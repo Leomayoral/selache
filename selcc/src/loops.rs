@@ -5584,6 +5584,449 @@ thread_local! {
     pub static DUAL_PAIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Strength-reduce loop-invariant linear multiples `iv * k` of constant-step
+/// induction variables inside straight-line scalar hardware loops into a
+/// running sum `v += step * k`, folding single-use loop-invariant addends
+/// (`(x +/- c) + iv * k +/- c2`) into `v`'s preheader initialization.
+///
+/// SELCC_NO=iv_strength_reduce.
+pub fn iv_strength_reduce(ops: &[IrOp]) -> Vec<IrOp> {
+    if crate::switches::off("iv_strength_reduce")
+        || !ops.iter().any(|op| matches!(op, IrOp::Mul(..)))
+    {
+        return ops.to_vec();
+    }
+
+    fn const_before_loop(ops: &[IrOp], defs: &Defs, v: VReg, at: usize, depth: usize) -> Option<i64> {
+        if depth > 8 {
+            return None;
+        }
+        if let Some(c) = constant(defs, v) {
+            return Some(c);
+        }
+        for k in (0..at).rev() {
+            if matches!(
+                ops[k],
+                IrOp::Label(_)
+                    | IrOp::Branch(_)
+                    | IrOp::JumpTable(..)
+                    | IrOp::HardwareLoop { .. }
+                    | IrOp::HardwareLoopReg { .. }
+                    | IrOp::Call(..)
+                    | IrOp::CallIndirect(..)
+                    | IrOp::CallStruct { .. }
+                    | IrOp::CallIndirectStruct { .. }
+                    | IrOp::Ret(_)
+                    | IrOp::RetStruct { .. }
+            ) {
+                return None;
+            }
+            if dest_vregs(&ops[k]).contains(&v) {
+                return match ops[k] {
+                    IrOp::LoadImm(_, c) => Some(c),
+                    IrOp::Copy(_, s) => const_before_loop(ops, defs, s, k, depth + 1),
+                    IrOp::Add(_, a, b) => Some(
+                        (const_before_loop(ops, defs, a, k, depth + 1)? as i32)
+                            .wrapping_add(const_before_loop(ops, defs, b, k, depth + 1)? as i32)
+                            as i64,
+                    ),
+                    IrOp::Sub(_, a, b) => Some(
+                        (const_before_loop(ops, defs, a, k, depth + 1)? as i32)
+                            .wrapping_sub(const_before_loop(ops, defs, b, k, depth + 1)? as i32)
+                            as i64,
+                    ),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
+    let mut done: HashSet<Label> = HashSet::default();
+    each_hardware_loop_with(ops, &mut |ops, h, e, end, facts| {
+        if done.contains(&end) {
+            return None;
+        }
+        done.insert(end);
+        let (lo, hi) = (h + 1, e);
+        if hi <= lo || facts.in_simd(ops, h) || facts.targeted(ops, end) {
+            return None;
+        }
+        if (h > 0 && facts.flags_live_after(ops, h - 1)) || facts.flags_live_after(ops, e) {
+            return None;
+        }
+        let body_ok = (lo..hi).all(|k| {
+            let op = &ops[k];
+            let allowed = matches!(op, IrOp::Dag(_)) || straight_body(ops, k, k + 1);
+            allowed
+                && !matches!(
+                    op,
+                    IrOp::Label(_)
+                        | IrOp::Simd(_)
+                        | IrOp::Mode1(..)
+                        | IrOp::SetTwin(..)
+                        | IrOp::GetTwin(..)
+                        | IrOp::AsmOut(..)
+                        | IrOp::KeepAlive(..)
+                )
+        });
+        if !body_ok {
+            return None;
+        }
+
+        let defs = facts.defs(ops);
+        let mut body_def_count: HashMap<VReg, usize> = HashMap::default();
+        let mut body_last_def: HashMap<VReg, usize> = HashMap::default();
+        for k in lo..hi {
+            for d in dest_vregs(&ops[k]) {
+                *body_def_count.entry(d).or_insert(0) += 1;
+                body_last_def.insert(d, k);
+            }
+        }
+        let body_defs = |v: VReg| body_def_count.get(&v).copied().unwrap_or(0);
+        let is_inv = |v: VReg| v != 0 && !body_def_count.contains_key(&v);
+
+        // Identify constant-step induction variables: iv -> (step_i32, update_pos, step_ops).
+        let mut step_vars: HashMap<VReg, (i32, usize, Vec<usize>)> = HashMap::default();
+        for k in lo..hi {
+            match ops[k] {
+                IrOp::Add(v, a, c) | IrOp::Add(v, c, a) if v != 0 && a == v && body_defs(v) == 1 => {
+                    if let Some(s) = constant(defs, c).and_then(|s| i32::try_from(s).ok()).filter(|&s| s != 0) {
+                        step_vars.insert(v, (s, k, vec![k]));
+                    }
+                }
+                IrOp::Sub(v, a, c) if v != 0 && a == v && body_defs(v) == 1 => {
+                    if let Some(s) = constant(defs, c)
+                        .and_then(|s| i32::try_from(s).ok())
+                        .and_then(|s| s.checked_neg())
+                        .filter(|&s| s != 0)
+                    {
+                        step_vars.insert(v, (s, k, vec![k]));
+                    }
+                }
+                IrOp::Copy(v, t) if v != 0 && t != v && body_defs(v) == 1 && body_defs(t) == 1 => {
+                    let Some(&ad) = body_last_def.get(&t) else { continue };
+                    if ad >= k {
+                        continue;
+                    }
+                    let is_v = |x: VReg| {
+                        x == v
+                            || (body_defs(x) == 1
+                                && body_last_def
+                                    .get(&x)
+                                    .is_some_and(|&cd| cd < ad && ops[cd] == IrOp::Copy(x, v)))
+                    };
+                    let step = match ops[ad] {
+                        IrOp::Add(_, x, c) if is_v(x) => constant(defs, c).and_then(|s| i32::try_from(s).ok()),
+                        IrOp::Add(_, c, x) if is_v(x) => constant(defs, c).and_then(|s| i32::try_from(s).ok()),
+                        IrOp::Sub(_, x, c) if is_v(x) => {
+                            constant(defs, c).and_then(|s| i32::try_from(s).ok()).and_then(|s| s.checked_neg())
+                        }
+                        _ => None,
+                    };
+                    if let Some(s) = step.filter(|&s| s != 0) {
+                        step_vars.insert(v, (s, k, vec![ad, k]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if step_vars.is_empty() {
+            return None;
+        }
+
+        let resolve_iv = |mut v: VReg, mut at: usize| -> Option<VReg> {
+            for _ in 0..4 {
+                if let Some(&(_, upd, _)) = step_vars.get(&v) {
+                    return (at < upd).then_some(v);
+                }
+                if body_defs(v) != 1 {
+                    return None;
+                }
+                let &d = body_last_def.get(&v)?;
+                if d >= at {
+                    return None;
+                }
+                if let IrOp::Copy(_, s) = ops[d] {
+                    v = s;
+                    at = d;
+                } else {
+                    return None;
+                }
+            }
+            None
+        };
+
+        let mut next_v = facts.fresh_vreg(ops);
+        let mut fresh = || {
+            let v = next_v;
+            next_v += 1;
+            v
+        };
+
+        let mut pre: Vec<IrOp> = Vec::new();
+        let mut replace: HashMap<usize, Vec<IrOp>> = HashMap::default();
+        let mut drop_ops: HashSet<usize> = HashSet::default();
+        let mut claimed: HashSet<usize> = HashSet::default();
+        let mut count = 0usize;
+
+        for mul_k in lo..hi {
+            if count >= 2 {
+                break;
+            }
+            if claimed.contains(&mul_k) || facts.flags_live_after(ops, mul_k) {
+                continue;
+            }
+            let IrOp::Mul(d, a, b) = ops[mul_k] else { continue };
+            if d == 0 || body_defs(d) != 1 {
+                continue;
+            }
+            let (iv, k_vreg) = if let (Some(iv), true) = (resolve_iv(a, mul_k), is_inv(b)) {
+                (iv, b)
+            } else if let (Some(iv), true) = (resolve_iv(b, mul_k), is_inv(a)) {
+                (iv, a)
+            } else {
+                continue;
+            };
+            if constant(defs, k_vreg).is_some_and(|c| c == 0 || c == 1 || c == -1) {
+                continue;
+            }
+
+            let step_c = step_vars[&iv].0;
+            let v = fresh();
+            let mut const_off: i32 = 0;
+            let mut inv_adds: Vec<(bool, VReg)> = Vec::new();
+            let mut absorbed = false;
+            let mut absorbed_addend = false;
+            let mut pend_replace: Vec<(usize, Vec<IrOp>)> = Vec::new();
+            let mut pend_drop: Vec<usize> = Vec::new();
+            let mut pend_claimed: Vec<usize> = Vec::new();
+
+            let mut absorb_inv = |is_sub: bool, inv_v: VReg| {
+                absorbed_addend = true;
+                if let Some(cv) = constant(defs, inv_v) {
+                    let c32 = cv as i32;
+                    const_off = if is_sub {
+                        const_off.wrapping_sub(c32)
+                    } else {
+                        const_off.wrapping_add(c32)
+                    };
+                } else {
+                    inv_adds.push((is_sub, inv_v));
+                }
+            };
+
+            // If `d` has a single use in the whole function (inside this loop),
+            // reassociate adjacent loop-invariant addends into `v`'s preheader init.
+            let mut chain_cur: Option<(VReg, usize)> = None;
+            if let &[u] = facts.reads(ops, d) {
+                if u > mul_k && u < hi && !claimed.contains(&u) && !facts.flags_live_after(ops, u) {
+                    if let IrOp::Add(r, x, y) = ops[u] {
+                        let other = if y == d && x != d {
+                            Some(x)
+                        } else if x == d && y != d {
+                            Some(y)
+                        } else {
+                            None
+                        };
+                        if let Some(other) = other {
+                            if is_inv(other) {
+                                absorb_inv(false, other);
+                                pend_replace.push((u, vec![IrOp::Copy(r, v)]));
+                                pend_claimed.push(u);
+                                absorbed = true;
+                                chain_cur = Some((r, u));
+                            } else if body_defs(other) == 1 {
+                                if let Some(&ld) = body_last_def.get(&other) {
+                                    if ld < u
+                                        && !claimed.contains(&ld)
+                                        && !facts.flags_live_after(ops, ld)
+                                        && facts.reads(ops, other) == [u]
+                                    {
+                                        let split = match ops[ld] {
+                                            IrOp::Add(_, p, q) if is_inv(q) && p != q && p != d => {
+                                                Some((p, false, q))
+                                            }
+                                            IrOp::Add(_, p, q) if is_inv(p) && p != q && q != d => {
+                                                Some((q, false, p))
+                                            }
+                                            IrOp::Sub(_, p, q) if is_inv(q) && p != q && p != d => {
+                                                Some((p, true, q))
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some((base, is_sub, c_inv)) = split {
+                                            let base_clobbered = (ld + 1..u)
+                                                .any(|p| dest_vregs(&ops[p]).contains(&base));
+                                            if !base_clobbered {
+                                                absorb_inv(is_sub, c_inv);
+                                                pend_drop.push(ld);
+                                                pend_replace.push((u, vec![IrOp::Add(r, base, v)]));
+                                                pend_claimed.push(ld);
+                                                pend_claimed.push(u);
+                                                absorbed = true;
+                                                chain_cur = Some((r, u));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !absorbed && r != 0 {
+                                // Still allow trailing `+ c2` on `Add(r, other, d)`.
+                                pend_replace.push((u, vec![IrOp::Add(r, other, v)]));
+                                pend_claimed.push(u);
+                                absorbed = true;
+                                chain_cur = Some((r, u));
+                            }
+                        }
+                    }
+                }
+            }
+
+            while let Some((cur, prev_u)) = chain_cur.take() {
+                if body_defs(cur) == 1 {
+                    if let &[u2] = facts.reads(ops, cur) {
+                        if u2 > prev_u
+                            && u2 < hi
+                            && !claimed.contains(&u2)
+                            && !pend_claimed.contains(&u2)
+                            && !facts.flags_live_after(ops, u2)
+                        {
+                            let next_link = match ops[u2] {
+                                IrOp::Add(r2, p, q) if p == cur && is_inv(q) && q != cur => {
+                                    Some((r2, false, q))
+                                }
+                                IrOp::Add(r2, p, q) if q == cur && is_inv(p) && p != cur => {
+                                    Some((r2, false, p))
+                                }
+                                IrOp::Sub(r2, p, q) if p == cur && is_inv(q) && q != cur => {
+                                    Some((r2, true, q))
+                                }
+                                _ => None,
+                            };
+                            if let Some((r2, is_sub, c_inv)) = next_link {
+                                absorb_inv(is_sub, c_inv);
+                                pend_replace.push((u2, vec![IrOp::Copy(r2, cur)]));
+                                pend_claimed.push(u2);
+                                chain_cur = Some((r2, u2));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // On SHARC+, Mul and Add both take 1 cycle, so strength-reducing
+            // `iv * k` to a new loop-carried sum `v` only pays off when it
+            // either eliminates at least one invariant addend or lets `iv`
+            // (and its step) die completely.
+            let iv_step_ops = &step_vars[&iv].2;
+            let iv_dies = facts.reads(ops, iv).iter().all(|&r| {
+                r >= lo
+                    && r < hi
+                    && (r == mul_k
+                        || iv_step_ops.contains(&r)
+                        || matches!(
+                            ops[r],
+                            IrOp::Copy(x, s)
+                                if s == iv
+                                    && body_defs(x) == 1
+                                    && facts.reads(ops, x).iter().all(|&xr| {
+                                        xr == mul_k || iv_step_ops.contains(&xr)
+                                    })
+                        ))
+            });
+            if !absorbed_addend && !iv_dies {
+                continue;
+            }
+            for (idx, rep) in pend_replace {
+                replace.insert(idx, rep);
+            }
+            drop_ops.extend(pend_drop);
+            claimed.extend(pend_claimed);
+
+            // Compute `delta = step_c * k_vreg` in preheader.
+            let k_const = constant(defs, k_vreg).map(|c| c as i32);
+            let delta_v = if let Some(kc) = k_const {
+                let dv = fresh();
+                pre.push(IrOp::LoadImm(dv, i64::from(step_c.wrapping_mul(kc))));
+                dv
+            } else if step_c == 1 {
+                k_vreg
+            } else if step_c == -1 {
+                let dv = fresh();
+                pre.push(IrOp::Neg(dv, k_vreg));
+                dv
+            } else {
+                let sv = fresh();
+                let dv = fresh();
+                pre.push(IrOp::LoadImm(sv, i64::from(step_c)));
+                pre.push(IrOp::Mul(dv, sv, k_vreg));
+                dv
+            };
+
+            // Pre-initialize `v = iv_init * k + const_off + inv_adds - delta`,
+            // so `v = v + delta` at `mul_k` produces the exact iteration-0 value.
+            let init_iv = const_before_loop(ops, defs, iv, h, 0).map(|c| c as i32);
+            if let (Some(iv0), Some(kc)) = (init_iv, k_const) {
+                let init_c = iv0
+                    .wrapping_mul(kc)
+                    .wrapping_add(const_off)
+                    .wrapping_sub(step_c.wrapping_mul(kc));
+                pre.push(IrOp::LoadImm(v, i64::from(init_c)));
+            } else {
+                if init_iv == Some(0) {
+                    pre.push(IrOp::LoadImm(v, i64::from(const_off)));
+                } else {
+                    pre.push(IrOp::Mul(v, iv, k_vreg));
+                    if const_off != 0 {
+                        let co = fresh();
+                        pre.push(IrOp::LoadImm(co, i64::from(const_off)));
+                        pre.push(IrOp::Add(v, v, co));
+                    }
+                }
+                pre.push(IrOp::Sub(v, v, delta_v));
+            }
+            for (is_sub, inv_v) in inv_adds {
+                if is_sub {
+                    pre.push(IrOp::Sub(v, v, inv_v));
+                } else {
+                    pre.push(IrOp::Add(v, v, inv_v));
+                }
+            }
+
+            claimed.insert(mul_k);
+            if absorbed {
+                replace.insert(mul_k, vec![IrOp::Add(v, v, delta_v)]);
+            } else {
+                replace.insert(mul_k, vec![IrOp::Add(v, v, delta_v), IrOp::Copy(d, v)]);
+            }
+            count += 1;
+        }
+
+        if count == 0 {
+            return None;
+        }
+
+        let mut out = Vec::with_capacity(ops.len() + pre.len() + count);
+        out.extend_from_slice(&ops[..h]);
+        out.extend(pre);
+        out.push(ops[h].clone());
+        for k in lo..hi {
+            if drop_ops.contains(&k) {
+                continue;
+            }
+            if let Some(rep) = replace.get(&k) {
+                out.extend(rep.iter().cloned());
+            } else {
+                out.push(ops[k].clone());
+            }
+        }
+        out.extend_from_slice(&ops[hi..]);
+        Some(out)
+    })
+}
+
+
 /// Order the straight bodies of hardware loops so that a float result is
 /// not read by the very next instruction, which stalls a cycle
 /// (Programming Reference, table 4-36).  List scheduling on the
@@ -9013,5 +9456,63 @@ mod tests {
             IrOp::Ret(Some(9)),
         ];
         assert_eq!(thread_constant_tests(&kept), kept);
+    }
+
+    #[test]
+    fn iv_strength_reduce_folds_linear_mul_and_const_addends() {
+        use IrOp::*;
+        // `acc = acc * 33 + 5 + 11 * i + 13; sink = acc;`
+        let ops = vec![
+            LoadImm(10, 0),  // acc
+            LoadImm(11, 0),  // i
+            LoadImm(12, 33),
+            LoadImm(13, 5),
+            LoadImm(14, 11),
+            LoadImm(15, 13),
+            LoadImm(16, 1),
+            HardwareLoop { count: 500, end_label: 7 },
+            Mul(20, 10, 12),
+            Add(21, 20, 13),
+            Mul(22, 14, 11),
+            Add(23, 21, 22),
+            Add(24, 23, 15),
+            Copy(10, 24),
+            StoreGlobal(10, "sink".into()),
+            Add(25, 11, 16),
+            Copy(11, 25),
+            Label(7),
+            Ret(Some(10)),
+        ];
+        let out = iv_strength_reduce(&ops);
+        let h = out.iter().position(|op| matches!(op, HardwareLoop { .. })).unwrap();
+        let e = out.iter().position(|op| *op == Label(7)).unwrap();
+        // Only the `acc * 33` multiply remains in the loop body; `11 * i`, `+ 5`,
+        // and `+ 13` are folded into the running sum initialized to `5 + 13 - 11 = 7`.
+        let muls_in_loop = out[h..e].iter().filter(|op| matches!(op, Mul(..))).count();
+        assert_eq!(muls_in_loop, 1, "{out:?}");
+        assert!(out[..h].iter().any(|op| matches!(op, LoadImm(_, 7))), "{out:?}");
+        assert!(out[..h].iter().any(|op| matches!(op, LoadImm(_, 11))), "{out:?}");
+
+        // Must NOT strength-reduce when `i` stays live for another use and no
+        // loop-invariant addend is absorbed (avoids adding live register pressure).
+        let live_iv = vec![
+            LoadImm(10, 0),
+            LoadImm(11, 0),
+            LoadImm(12, 2654435761),
+            LoadImm(13, 3),
+            LoadImm(14, 1),
+            HardwareLoop { count: 2000, end_label: 8 },
+            Copy(15, 11),       // shared copy feeding BitAnd, Mul, and i+1
+            BitAnd(20, 15, 13), // keeps `i` (11) live
+            Mul(21, 15, 12),    // no invariant addend
+            BitXor(22, 20, 21),
+            Add(23, 10, 22),
+            Copy(10, 23),
+            Add(24, 15, 14),
+            Copy(11, 24),
+            Label(8),
+            Ret(Some(10)),
+        ];
+        assert_eq!(iv_strength_reduce(&live_iv), live_iv);
     }
 }

@@ -12,7 +12,7 @@ use crate::det_hash::HashSet;
 use std::sync::OnceLock;
 
 /// Every switch, with what turning it off leaves.
-pub const SWITCHES: [(&str, &str); 164] = [
+pub const SWITCHES: [(&str, &str); 165] = [
     ("add_chains", "a run of constant adds whose intermediate sums nothing else reads stays one add per step"),
     ("address_regs", "a load or store through an address a loop computes or keeps goes by way of I4, set right before it"),
     ("all_late", "a loop pipelined in a SIMD region places only its loads as late as their readers let them"),
@@ -102,6 +102,7 @@ pub const SWITCHES: [(&str, &str); 164] = [
     ("inline_fminmax", "copysignf, fminf and fmaxf are calls to libsel's, not compiled in line"),
     ("inline_scopes", "an inlined call's objects are the function's own, never sharing slots with another call's"),
     ("inner_unswitch", "an invariant test in a loop with no loop inside stays in it"),
+    ("iv_strength_reduce", "loop-invariant linear multiples of a hardware-loop induction variable keep multiplying each pass instead of stepping a running sum"),
     ("jam_globals", "two passes run at once test their walks apart even where each is of another global"),
     ("jam_passes", "a loop with a loop inside runs its passes one at a time, never two at once on PEx and PEy"),
     ("jump_ends", "a value the graph allocator finds live at the function's entry only through the edge it keeps from an unconditional jump to what follows it stays live up to the entry"),

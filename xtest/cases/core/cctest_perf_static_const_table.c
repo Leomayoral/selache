@@ -5,6 +5,8 @@
 /* @expect 0x0 */
 /* @exp_ticks 0x206 */
 /* @sim_err 83 */
+/* @max_ticks 2800 */
+/* @slow_without iv_strength_reduce */
 
 /* t is const and never written or handed out, so t[1] and t[3] are its
  * initializer's values; read from memory, they cost two loads a pass that

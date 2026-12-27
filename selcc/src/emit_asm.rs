@@ -6471,6 +6471,14 @@ fn emit_function_with(
     ir = if run("dag_walks") && graph && !off("dag_walks") { dead(crate::loops::dag_walks(&ir)) } else { ir };
     ir = crate::simd::settle_broadcasts(&ir);
     ir = if graph { crate::loops::address_regs(&ir) } else { ir };
+    // SELCC_NO=iv_strength_reduce: loop-invariant linear multiples of a
+    // hardware-loop induction variable keep multiplying each pass.
+    ir = if graph && !off("iv_strength_reduce") {
+        let next = crate::loops::iv_strength_reduce(&ir);
+        if next != ir { dead(fwd(next)) } else { ir }
+    } else {
+        ir
+    };
     // SELCC_NO=schedule_loops: bodies keep their order.
     ir = if run("schedule_loops") && graph && !off("schedule_loops") { crate::loops::schedule_loops(&ir) } else { ir };
     // SELCC_NO=pipeline: no modulo scheduling.
