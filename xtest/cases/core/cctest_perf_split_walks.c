@@ -5,7 +5,7 @@
 /* @expect 0xd3ba5b30 */
 /* @exp_ticks 0x152f */
 /* @sim_err 868 */
-/* @max_ticks 46000 */
+/* @max_ticks 29500 */
 /* @slow_without split_walks */
 
 /* x[i] is read and written where it was read: the reads go through one

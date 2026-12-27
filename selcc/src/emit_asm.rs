@@ -6329,6 +6329,12 @@ fn emit_function_with(
             ir = if graph && !off("narrow_compares") { crate::loops::narrow_compares(&ir) } else { ir };
             // SELCC_NO=hoist: invariants stay in their loops.
             ir = if hoist { crate::loops::hoist_invariants(&ir) } else { ir };
+            // SELCC_NO=cyclic_mod: counted-loop (i + base) % m keeps its Mod call.
+            ir = if graph && !off("cyclic_mod") {
+                dead(crate::loops::cyclic_mod(&ir))
+            } else {
+                ir
+            };
             ir = if run("counted_loops") && graph && !no_hw { crate::loops::counted_loops(&ir) } else { ir };
             // SELCC_NO=remove_dead: dead counters and values stay.
             // SELCC_NO=forward_copies: copies are not forwarded.

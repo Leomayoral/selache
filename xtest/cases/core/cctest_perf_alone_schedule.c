@@ -5,7 +5,7 @@
 /* @expect 0x3eaea2bc */
 /* @exp_ticks 0x1053 */
 /* @sim_err 669 */
-/* @max_ticks 35000 */
+/* @max_ticks 25000 */
 /* @slow_without alone_schedule */
 
 /* An integer product and a sum each take a whole compute, so the body

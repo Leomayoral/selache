@@ -5,7 +5,7 @@
 /* @expect 0xd357782c */
 /* @exp_ticks 0x1236 */
 /* @sim_err 746 */
-/* @max_ticks 39804 */
+/* @max_ticks 31500 */
 /* @slow_without down_walks */
 
 /* l -= 2 w walks a DAG register down by its stride, as h += 2 w walks

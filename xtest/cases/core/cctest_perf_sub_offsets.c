@@ -5,8 +5,8 @@
 /* @expect 0x26311280 */
 /* @exp_ticks 0x4290 */
 /* @sim_err 2727 */
-/* @max_ticks 160000 */
-/* @slow_without sub_offsets */
+/* @max_ticks 90000 */
+/* @slow_without sub_offsets,cyclic_mod */
 
 /* Each field is a byte or a short at a constant from the record's
    pointer: the access takes the constant as its offset from the one

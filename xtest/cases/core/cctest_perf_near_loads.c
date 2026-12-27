@@ -5,7 +5,7 @@
 /* @expect 0x80d88066 */
 /* @exp_ticks 0x487 */
 /* @sim_err 186 */
-/* @max_ticks 10500 */
+/* @max_ticks 7500 */
 /* @slow_without near_loads */
 
 /* Each pass loads a[i] and adds it.  Loaded two cycles ahead of the add,

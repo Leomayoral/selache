@@ -12,7 +12,7 @@ use crate::det_hash::HashSet;
 use std::sync::OnceLock;
 
 /// Every switch, with what turning it off leaves.
-pub const SWITCHES: [(&str, &str); 164] = [
+pub const SWITCHES: [(&str, &str); 165] = [
     ("add_chains", "a run of constant adds whose intermediate sums nothing else reads stays one add per step"),
     ("address_regs", "a load or store through an address a loop computes or keeps goes by way of I4, set right before it"),
     ("all_late", "a loop pipelined in a SIMD region places only its loads as late as their readers let them"),
@@ -40,6 +40,7 @@ pub const SWITCHES: [(&str, &str); 164] = [
     ("constant_tests", "a path that sets a value to a constant goes on to the test of it where paths join, branching twice"),
     ("copy_lookahead", "the allocator gives a value the register an uncoloured neighbour's copy partner holds, keeping the copy, though another is free"),
     ("copy_runs", "a register copy is forwarded into the next instruction only, not into a short run that reads the copy and then writes it"),
+    ("cyclic_mod", "a counted loop's (i + base) % m stays a division each pass instead of stepping a remainder register"),
     ("dag2", "pointer walks use DAG1 only"),
     ("dag2_saves", "a DAG2 register the function keeps for its caller is saved by way of R0, not stored through I6"),
     ("dag_gathers", "a load off a base fixed for a loop, at an index the loop works out, goes through an I register set to the address each pass, not the base in I and the index in M"),

@@ -575,6 +575,836 @@ fn find_loops(ops: &[IrOp], nested_ok: bool) -> Vec<Loop> {
     out
 }
 
+/// Replace `(k + r) % m` (or `k % m`) in a unit-stepped counted loop with a
+/// remainder register initialized once in a zero-trip-guarded preheader and
+/// stepped by `+1` with wrap-to-zero at the latch.
+///
+/// Soundness requirements:
+/// - Single-exit innermost loop (`!lp.far`) with header `Cmp(k, bound); BranchCond(Ge, exit)`.
+/// - `k` starts at non-negative constant `init_k >= 0` (`init_k == 0` when `r` is present)
+///   and steps unconditionally by `+1` once per iteration at `ind.update`.
+/// - `m` is loop-invariant and proven `> 0` inside the body (`m == bound` or constant `> 0`).
+/// - `r` (if present) is loop-invariant and proven `>= 0` (constant `>= 0`, non-negative
+///   single-def op, or enclosing bounded positive-step loop counter).
+/// - The preheader `Mod` is guarded by `init_k < bound` so 0-trip loops (including `m <= 0`)
+///   never speculatively execute a division.
+///
+/// SELCC_NO=cyclic_mod disables this pass.
+pub fn cyclic_mod(ops: &[IrOp]) -> Vec<IrOp> {
+    if !ops.iter().any(|op| matches!(op, IrOp::Mod(..) | IrOp::UMod(..))) {
+        return ops.to_vec();
+    }
+    let mut next_vreg = fresh_vreg(ops);
+    let mut out = ops.to_vec();
+    while cyclic_mod_once(&mut out, &mut next_vreg) || cyclic_mod_hw_once(&mut out, &mut next_vreg) {}
+    out
+}
+
+/// Resolve `v` to a constant scanning backward within the straight run
+/// (crossing loop-entry guard `BranchCond`s, which can only exit).
+fn cyclic_const_before(ops: &[IrOp], defs: &Defs, v: VReg, at: usize, depth: usize) -> Option<i64> {
+    if depth > 6 {
+        return None;
+    }
+    if let Some(c) = constant(defs, v) {
+        return Some(c);
+    }
+    let lo = at.saturating_sub(64);
+    for k in (lo..at).rev() {
+        if matches!(
+            ops[k],
+            IrOp::Label(_)
+                | IrOp::Branch(_)
+                | IrOp::JumpTable(..)
+                | IrOp::HardwareLoop { .. }
+                | IrOp::HardwareLoopReg { .. }
+                | IrOp::Call(..)
+                | IrOp::CallIndirect(..)
+                | IrOp::CallStruct { .. }
+                | IrOp::CallIndirectStruct { .. }
+        ) {
+            return None;
+        }
+        if dest_vregs(&ops[k]).contains(&v) {
+            return match ops[k] {
+                IrOp::LoadImm(_, c) => Some(c),
+                IrOp::Copy(_, s) => cyclic_const_before(ops, defs, s, k, depth + 1),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn cyclic_mod_once(ops: &mut Vec<IrOp>, next_vreg: &mut VReg) -> bool {
+    let defs = def_counts(ops);
+    let labels = label_positions(ops);
+    let const_before = cyclic_const_before;
+
+    // Whole-span single-def values provably in `[0, i32::MAX]`.
+    let mut nonneg_global: HashSet<VReg> = HashSet::default();
+    for _ in 0..4 {
+        let mut changed = false;
+        for op in ops.iter() {
+            let d = match *op {
+                IrOp::LoadImm(d, c) if (c as i32) >= 0 => Some(d),
+                IrOp::Copy(d, s) if nonneg_global.contains(&s) => Some(d),
+                IrOp::LoadSub(d, _, _, w) if !w.signed && (w.bytes == 1 || w.bytes == 2) => Some(d),
+                IrOp::ExtractByte64(d, ..) => Some(d),
+                IrOp::BitFieldExtract { dst, len, signed: false, .. } if len < 32 => Some(dst),
+                IrOp::BitAnd(d, a, b) if nonneg_global.contains(&a) || nonneg_global.contains(&b) => Some(d),
+                IrOp::BitOr(d, a, b) | IrOp::BitXor(d, a, b)
+                    if nonneg_global.contains(&a) && nonneg_global.contains(&b) => Some(d),
+                IrOp::Lshr(d, a, b)
+                    if constant(&defs, b).is_some_and(|n| n < 0 || (n == 0 && nonneg_global.contains(&a))) =>
+                {
+                    Some(d)
+                }
+                IrOp::Shr(d, a, b) if nonneg_global.contains(&a) && constant(&defs, b).is_some_and(|n| n <= 0) => {
+                    Some(d)
+                }
+                _ => None,
+            };
+            if let Some(d) = d {
+                if defs.get(&d) == Some(&1) && nonneg_global.insert(d) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Enclosing compare-and-branch loop counters provably in `[0, bound)` with `bound > 0`.
+    let mut nonneg_outer: Vec<(usize, usize, VReg)> = Vec::new();
+    let mut jumps_to: HashMap<Label, Vec<usize>> = HashMap::default();
+    for (i, op) in ops.iter().enumerate() {
+        for l in op.targets() {
+            jumps_to.entry(l).or_default().push(i);
+        }
+    }
+    for (back, op) in ops.iter().enumerate() {
+        let IrOp::Branch(t) = op else { continue };
+        let Some(&top) = labels.get(t) else { continue };
+        if top >= back {
+            continue;
+        }
+        let entered = jumps_to
+            .get(t)
+            .is_some_and(|from| from.iter().any(|&i| i <= top || i > back));
+        if entered {
+            continue;
+        }
+        let lo = top + 1;
+        let Some(bc) = (lo..back).find(|&i| {
+            matches!(ops[i], IrOp::BranchCond(Cond::Ge, l) if labels.get(&l).is_some_and(|&p| p > back))
+        }) else {
+            continue;
+        };
+        if bc < lo + 1 || !(lo..bc - 1).all(|i| is_pure(&ops[i])) {
+            continue;
+        }
+        let IrOp::Cmp(x, y) = ops[bc - 1] else { continue };
+        let Some(bound_c) = constant(&defs, y).filter(|&c| c > 0 && c <= i32::MAX as i64) else {
+            continue;
+        };
+        let outer_k = copy_source(ops, lo, bc - 1, x).map_or(x, |(s, _)| s);
+        let Some(init_c) = const_before(ops, &defs, outer_k, top, 0) else {
+            continue;
+        };
+        if !(0..=bound_c).contains(&init_c) {
+            continue;
+        }
+        let updates: Vec<usize> = (lo..back).filter(|&i| dest_vregs(&ops[i]).contains(&outer_k)).collect();
+        if updates.len() != 1 {
+            continue;
+        }
+        let u = updates[0];
+        let IrOp::Copy(_, tv) = ops[u] else { continue };
+        let Some(tdef) = (lo..u).rev().find(|&i| dest_vregs(&ops[i]).contains(&tv)) else {
+            continue;
+        };
+        let IrOp::Add(_, a, b) = ops[tdef] else { continue };
+        let is_ok = |v: VReg| {
+            v == outer_k || copy_source(ops, lo, tdef, v).is_some_and(|(s, _)| s == outer_k)
+        };
+        let step = if is_ok(a) {
+            constant(&defs, b)
+        } else if is_ok(b) {
+            constant(&defs, a)
+        } else {
+            None
+        };
+        if step.is_some_and(|s| s > 0 && bound_c.checked_add(s).is_some_and(|m| m <= i32::MAX as i64)) {
+            nonneg_outer.push((top, back, outer_k));
+        }
+    }
+
+    // Follow straight-line `Copy`s backward from `at` (and single-def `Copy`s
+    // of single-def sources) to find the canonical vreg holding `v`'s value.
+    let canonical_at = |v: VReg, at: usize| -> VReg {
+        let mut cur = v;
+        let mut pos = at;
+        for _ in 0..8 {
+            let lo = pos.saturating_sub(64);
+            let mut found = None;
+            for j in (lo..pos).rev() {
+                if matches!(
+                    ops[j],
+                    IrOp::Label(_)
+                        | IrOp::Branch(_)
+                        | IrOp::JumpTable(..)
+                        | IrOp::HardwareLoop { .. }
+                        | IrOp::HardwareLoopReg { .. }
+                ) {
+                    break;
+                }
+                if dest_vregs(&ops[j]).contains(&cur) {
+                    if let IrOp::Copy(_, s) = ops[j] {
+                        found = Some((s, j));
+                    }
+                    break;
+                }
+            }
+            if let Some((s, j)) = found {
+                cur = s;
+                pos = j;
+                continue;
+            }
+            if defs.get(&cur) == Some(&1) {
+                if let Some(j) = ops.iter().position(|op| matches!(*op, IrOp::Copy(d, _) if d == cur)) {
+                    if let IrOp::Copy(_, s) = ops[j] {
+                        if defs.get(&s) == Some(&1) {
+                            cur = s;
+                            pos = j;
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        cur
+    };
+
+    // Trace `v` back through straight-line Copy ops before `at` to see if it is provably >= 0.
+    let is_nonneg_at = |v: VReg, at: usize, lp_top: usize, lp_back: usize| -> bool {
+        let mut cur = v;
+        let mut pos = at;
+        for _ in 0..6 {
+            if constant(&defs, cur).is_some_and(|c| (c as i32) >= 0) || nonneg_global.contains(&cur) {
+                return true;
+            }
+            if nonneg_outer.iter().any(|&(ot, ob, ok)| ok == cur && ot < lp_top && lp_back < ob) {
+                return true;
+            }
+            let lo = pos.saturating_sub(64);
+            let mut next_cur = None;
+            for j in (lo..pos).rev() {
+                if matches!(
+                    ops[j],
+                    IrOp::Label(_)
+                        | IrOp::Branch(_)
+                        | IrOp::JumpTable(..)
+                        | IrOp::HardwareLoop { .. }
+                        | IrOp::HardwareLoopReg { .. }
+                ) {
+                    break;
+                }
+                if dest_vregs(&ops[j]).contains(&cur) {
+                    if let IrOp::Copy(_, s) = ops[j] {
+                        next_cur = Some((s, j));
+                    }
+                    break;
+                }
+            }
+            let Some((s, j)) = next_cur else { break };
+            cur = s;
+            pos = j;
+        }
+        false
+    };
+
+    for lp in find_loops(ops, false) {
+        if lp.far {
+            continue;
+        }
+        let lo = lp.top + 1;
+        let body = lo..lp.back;
+        let Some(bc) = body
+            .clone()
+            .find(|&i| matches!(ops[i], IrOp::BranchCond(_, l) if l == lp.exit_label))
+        else {
+            continue;
+        };
+        if bc < lo + 1 || !(lo..bc - 1).all(|i| is_pure(&ops[i])) {
+            continue;
+        }
+        let (&IrOp::Cmp(x, bound), &IrOp::BranchCond(Cond::Ge, _)) = (&ops[bc - 1], &ops[bc]) else {
+            continue;
+        };
+        let inner_labels: HashSet<Label> = body
+            .clone()
+            .filter_map(|i| if let IrOp::Label(l) = ops[i] { Some(l) } else { None })
+            .collect();
+        let mut top = vec![true; lp.back - lo];
+        let mut bad_cfg = false;
+        for i in body.clone() {
+            if i == bc {
+                continue;
+            }
+            match &ops[i] {
+                IrOp::HardwareLoop { .. } | IrOp::HardwareLoopReg { .. } | IrOp::JumpTable(..) => {
+                    bad_cfg = true;
+                    break;
+                }
+                IrOp::Branch(l) | IrOp::BranchCond(_, l) => {
+                    if !inner_labels.contains(l) {
+                        bad_cfg = true;
+                        break;
+                    }
+                    let Some(&t) = labels.get(l) else {
+                        bad_cfg = true;
+                        break;
+                    };
+                    if t > i && t <= lp.back {
+                        top[i + 1 - lo..t - lo].iter_mut().for_each(|v| *v = false);
+                    } else {
+                        bad_cfg = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if bad_cfg {
+            continue;
+        }
+        let defined_in: HashSet<VReg> = body.clone().flat_map(|i| dest_vregs(&ops[i])).collect();
+        let bound_inv = copy_source(ops, lo, bc - 1, bound).map_or(bound, |(s, _)| s);
+        let bound_const = constant(&defs, bound_inv)
+            .or_else(|| const_before(ops, &defs, bound_inv, bc - 1, 0));
+        if bound_const.is_none() && defined_in.contains(&bound_inv) {
+            continue;
+        }
+        let (k, xat) = match copy_source(ops, lo, bc - 1, x) {
+            Some((s, at)) => (s, at),
+            None => (x, bc - 1),
+        };
+        let Some(ind) = induction(ops, &lp, &defs, k).filter(|ind| top[ind.update - lo]) else {
+            continue;
+        };
+        if ind.step != 1 || xat >= ind.update {
+            continue;
+        }
+        let Some(init_k) = const_before(ops, &defs, k, lp.top, 0) else {
+            continue;
+        };
+        if !(0..=i32::MAX as i64).contains(&init_k) {
+            continue;
+        }
+        if bound_const.is_some_and(|b| (init_k as i32) >= (b as i32)) {
+            continue;
+        }
+
+        let is_k_read = |v: VReg, before: usize| -> bool {
+            v == k
+                || matches!(
+                    copy_source(ops, lo, before, v),
+                    Some((s, _)) if s == k && body.clone().filter(|&i| dest_vregs(&ops[i]).contains(&v)).count() == 1
+                )
+        };
+        let inv_read = |v: VReg, before: usize| -> Option<VReg> {
+            if !defined_in.contains(&v) {
+                Some(v)
+            } else {
+                match copy_source(ops, lo, before, v) {
+                    Some((s, _))
+                        if !defined_in.contains(&s)
+                            && body.clone().filter(|&i| dest_vregs(&ops[i]).contains(&v)).count() == 1 =>
+                    {
+                        Some(s)
+                    }
+                    _ => None,
+                }
+            }
+        };
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ModDiv {
+            Var(VReg),
+            Const(i64),
+        }
+        let mut hits: Vec<(usize, VReg, Option<VReg>, ModDiv, bool)> = Vec::new();
+        let bound_root = canonical_at(bound_inv, lp.top);
+        for mod_idx in bc + 1..ind.update {
+            let (dst, dividend, m, is_unsigned) = match ops[mod_idx] {
+                IrOp::Mod(dst, dividend, m) => (dst, dividend, m, false),
+                IrOp::UMod(dst, dividend, m) => (dst, dividend, m, true),
+                _ => continue,
+            };
+            let m_const = constant(&defs, m)
+                .or_else(|| constant(&defs, canonical_at(m, mod_idx)))
+                .or_else(|| const_before(ops, &defs, m, mod_idx, 0));
+            let m_div = if let Some(c) = m_const {
+                // Power-of-two constant divisors already lower to a single BitAnd.
+                if (c as i32) <= 0 || (c as u32).is_power_of_two() {
+                    continue;
+                }
+                ModDiv::Const(c)
+            } else {
+                let Some(m_inv) = inv_read(m, mod_idx) else { continue };
+                if canonical_at(m_inv, lp.top) != bound_root {
+                    continue;
+                }
+                ModDiv::Var(m_inv)
+            };
+            let base_r = if is_k_read(dividend, mod_idx) {
+                Some(None)
+            } else {
+                let ddefs: Vec<usize> = (lo..mod_idx)
+                    .filter(|&i| dest_vregs(&ops[i]).contains(&dividend))
+                    .collect();
+                if ddefs.len() != 1 {
+                    None
+                } else if let IrOp::Add(_, a, b) = ops[ddefs[0]] {
+                    let add_idx = ddefs[0];
+                    if is_k_read(a, add_idx) {
+                        inv_read(b, add_idx)
+                            .filter(|&r| is_nonneg_at(r, lp.top, lp.top, lp.back))
+                            .map(Some)
+                    } else if is_k_read(b, add_idx) {
+                        inv_read(a, add_idx)
+                            .filter(|&r| is_nonneg_at(r, lp.top, lp.top, lp.back))
+                            .map(Some)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            let Some(base_r) = base_r else { continue };
+            if base_r.is_some() && init_k != 0 {
+                continue;
+            }
+            hits.push((mod_idx, dst, base_r, m_div, is_unsigned));
+        }
+        if hits.is_empty() {
+            continue;
+        }
+
+        let mut fresh = || {
+            let v = *next_vreg;
+            *next_vreg += 1;
+            v
+        };
+        let zero_v = fresh();
+        let init_v = if init_k == 0 { zero_v } else { fresh() };
+        let one_v = fresh();
+        let mut pre = vec![IrOp::LoadImm(zero_v, 0)];
+        if init_k != 0 {
+            pre.push(IrOp::LoadImm(init_v, init_k));
+        }
+        if bound_const.is_none() {
+            pre.push(IrOp::Cmp(init_v, bound_inv));
+            pre.push(IrOp::BranchCond(Cond::Ge, lp.exit_label));
+        }
+        pre.push(IrOp::LoadImm(one_v, 1));
+        let mut const_divs: Vec<(i64, VReg)> = Vec::new();
+        let mut rem_map: Vec<(Option<VReg>, ModDiv, VReg, VReg)> = Vec::new();
+        for &(_, _, base_r, m_div, is_unsigned) in &hits {
+            if !rem_map.iter().any(|&(br, mm, _, _)| br == base_r && mm == m_div) {
+                let m_vreg = match m_div {
+                    ModDiv::Var(mv) => mv,
+                    ModDiv::Const(c) => {
+                        if let Some(&(_, mv)) = const_divs.iter().find(|&&(cc, _)| cc == c) {
+                            mv
+                        } else {
+                            let mv = fresh();
+                            pre.push(IrOp::LoadImm(mv, c));
+                            const_divs.push((c, mv));
+                            mv
+                        }
+                    }
+                };
+                let rem = fresh();
+                match base_r {
+                    Some(r) => pre.push(if is_unsigned {
+                        IrOp::UMod(rem, r, m_vreg)
+                    } else {
+                        IrOp::Mod(rem, r, m_vreg)
+                    }),
+                    None if init_k == 0 => pre.push(IrOp::Copy(rem, zero_v)),
+                    None => pre.push(if is_unsigned {
+                        IrOp::UMod(rem, init_v, m_vreg)
+                    } else {
+                        IrOp::Mod(rem, init_v, m_vreg)
+                    }),
+                }
+                rem_map.push((base_r, m_div, m_vreg, rem));
+            }
+        }
+        for &(mod_idx, dst, base_r, m_div, _) in &hits {
+            let rem = rem_map.iter().find(|&&(br, mm, _, _)| br == base_r && mm == m_div).unwrap().3;
+            ops[mod_idx] = IrOp::Copy(dst, rem);
+        }
+        let mut latch = Vec::new();
+        for &(_, _, m_vreg, rem) in &rem_map {
+            let next_r = fresh();
+            latch.push(IrOp::Add(next_r, rem, one_v));
+            latch.push(IrOp::Cmp(next_r, m_vreg));
+            latch.push(IrOp::CondMove(next_r, zero_v, Cond::Eq));
+            latch.push(IrOp::Copy(rem, next_r));
+        }
+        let back = lp.back;
+        let top_idx = lp.top;
+        ops.splice(back..back, latch);
+        ops.splice(top_idx..top_idx, pre);
+        return true;
+    }
+    false
+}
+
+/// Replace affine `(scale * iv + bias) % c` inside constant-count hardware
+/// loops (`HardwareLoop { count: n, .. }` with `n >= 4` and non-power-of-two
+/// constant `c`) with a running remainder updated at the latch.
+fn cyclic_mod_hw_once(ops: &mut Vec<IrOp>, next_vreg: &mut VReg) -> bool {
+    let defs = def_counts(ops);
+    let labels = label_positions(ops);
+    let live = flags_live_out(ops);
+    let mut jumps_to: HashMap<Label, Vec<usize>> = HashMap::default();
+    for (i, op) in ops.iter().enumerate() {
+        for l in op.targets() {
+            jumps_to.entry(l).or_default().push(i);
+        }
+    }
+
+    for h in 0..ops.len() {
+        let IrOp::HardwareLoop { count: n, end_label } = ops[h] else { continue };
+        if n < 4 {
+            continue;
+        }
+        let Some(&e) = labels.get(&end_label) else { continue };
+        let (lo, hi) = (h + 1, e);
+        if hi <= lo {
+            continue;
+        }
+        if !(lo..hi).any(|i| matches!(ops[i], IrOp::Mod(..) | IrOp::UMod(..))) {
+            continue;
+        }
+        if live[e - 1] || live[e] {
+            continue;
+        }
+
+        let inner_labels: HashSet<Label> = (lo..hi)
+            .filter_map(|i| if let IrOp::Label(l) = ops[i] { Some(l) } else { None })
+            .collect();
+        if inner_labels
+            .iter()
+            .any(|l| jumps_to.get(l).is_some_and(|from| from.iter().any(|&j| !(lo..hi).contains(&j))))
+        {
+            continue;
+        }
+        let mut top = vec![true; hi - lo];
+        let mut bad_cfg = false;
+        for i in lo..hi {
+            match &ops[i] {
+                IrOp::HardwareLoop { .. }
+                | IrOp::HardwareLoopReg { .. }
+                | IrOp::JumpTable(..)
+                | IrOp::Ret(_)
+                | IrOp::RetStruct { .. }
+                | IrOp::Simd(_)
+                | IrOp::AsmOut(..)
+                | IrOp::Call(..)
+                | IrOp::CallIndirect(..)
+                | IrOp::CallStruct { .. }
+                | IrOp::CallIndirectStruct { .. } => {
+                    bad_cfg = true;
+                    break;
+                }
+                IrOp::Branch(l) | IrOp::BranchCond(_, l) => {
+                    if !inner_labels.contains(l) {
+                        bad_cfg = true;
+                        break;
+                    }
+                    let Some(&t) = labels.get(l) else {
+                        bad_cfg = true;
+                        break;
+                    };
+                    if t > i && t < hi {
+                        top[i + 1 - lo..t - lo].iter_mut().for_each(|v| *v = false);
+                    } else {
+                        bad_cfg = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if bad_cfg {
+            continue;
+        }
+
+        let mut set_by: HashMap<VReg, usize> = HashMap::default();
+        for op in &ops[lo..hi] {
+            let mut d = dest_vregs(op);
+            d.sort_unstable();
+            d.dedup();
+            for v in d {
+                *set_by.entry(v).or_insert(0) += 1;
+            }
+        }
+        let body_defs = |v: VReg| set_by.get(&v).copied().unwrap_or(0);
+        let const_at = |v: VReg, at: usize| -> Option<i64> {
+            constant(&defs, v).or_else(|| cyclic_const_before(ops, &defs, v, at, 0))
+        };
+        let same_block = |from: usize, to: usize| -> bool {
+            !(from + 1..to).any(|k| {
+                matches!(ops[k], IrOp::Label(_) | IrOp::Branch(_) | IrOp::BranchCond(..))
+            })
+        };
+        let root_in_body = |mut v: VReg, mut at: usize| -> VReg {
+            for _ in 0..8 {
+                let Some((s, c)) = copy_source(ops, lo, at, v) else { break };
+                if !top[c - lo] && !same_block(c, at) {
+                    break;
+                }
+                v = s;
+                at = c;
+            }
+            v
+        };
+
+        let mut ivs: HashMap<VReg, (i64, i64, usize)> = HashMap::default();
+        for upd_k in lo..hi {
+            if !top[upd_k - lo] {
+                continue;
+            }
+            let (iv, step_op_idx) = match ops[upd_k] {
+                IrOp::Copy(iv, t) if iv != 0 && body_defs(iv) == 1 => {
+                    let Some(td) = (lo..upd_k)
+                        .rev()
+                        .find(|&j| dest_vregs(&ops[j]).contains(&t))
+                        .filter(|&td| top[td - lo] && body_defs(t) == 1)
+                    else {
+                        continue;
+                    };
+                    (iv, td)
+                }
+                IrOp::Add(iv, ..) | IrOp::Sub(iv, ..) if iv != 0 && body_defs(iv) == 1 => (iv, upd_k),
+                _ => continue,
+            };
+            let step = match ops[step_op_idx] {
+                IrOp::Add(_, a, b) => {
+                    if root_in_body(a, step_op_idx) == iv {
+                        const_at(b, step_op_idx)
+                    } else if root_in_body(b, step_op_idx) == iv {
+                        const_at(a, step_op_idx)
+                    } else {
+                        None
+                    }
+                }
+                IrOp::Sub(_, a, b) if root_in_body(a, step_op_idx) == iv => {
+                    const_at(b, step_op_idx).and_then(|c| c.checked_neg())
+                }
+                _ => None,
+            };
+            let Some(step_iv) = step.filter(|&s| s > 0) else { continue };
+            let Some(init_iv) = cyclic_const_before(ops, &defs, iv, h, 0) else { continue };
+            if !(0..=i32::MAX as i64).contains(&init_iv) {
+                continue;
+            }
+            ivs.insert(iv, (init_iv, step_iv, upd_k));
+        }
+        if ivs.is_empty() {
+            continue;
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn resolve_affine(
+            ops: &[IrOp],
+            defs: &Defs,
+            ivs: &HashMap<VReg, (i64, i64, usize)>,
+            top: &[bool],
+            lo: usize,
+            set_by: &HashMap<VReg, usize>,
+            v: VReg,
+            before: usize,
+            depth: usize,
+        ) -> Option<(VReg, i128, i128)> {
+            if depth > 6 {
+                return None;
+            }
+            if let Some(&(_, _, upd_k)) = ivs.get(&v) {
+                return (before <= upd_k).then_some((v, 1, 0));
+            }
+            if set_by.get(&v).copied().unwrap_or(0) != 1 {
+                return None;
+            }
+            let def_idx = (lo..before).rev().find(|&k| dest_vregs(&ops[k]).contains(&v))?;
+            let dominated = top[def_idx - lo]
+                || !(def_idx + 1..before)
+                    .any(|k| matches!(ops[k], IrOp::Label(_) | IrOp::Branch(_) | IrOp::BranchCond(..)));
+            if !dominated {
+                return None;
+            }
+            let const_at = |x: VReg| constant(defs, x).or_else(|| cyclic_const_before(ops, defs, x, def_idx, 0));
+            match ops[def_idx] {
+                IrOp::Copy(_, s) => resolve_affine(ops, defs, ivs, top, lo, set_by, s, def_idx, depth + 1),
+                IrOp::Add(_, a, b) => {
+                    if let Some(k) = const_at(b).filter(|&k| k >= 0) {
+                        let (iv, sc, bi) = resolve_affine(ops, defs, ivs, top, lo, set_by, a, def_idx, depth + 1)?;
+                        Some((iv, sc, bi.checked_add(k as i128)?))
+                    } else if let Some(k) = const_at(a).filter(|&k| k >= 0) {
+                        let (iv, sc, bi) = resolve_affine(ops, defs, ivs, top, lo, set_by, b, def_idx, depth + 1)?;
+                        Some((iv, sc, bi.checked_add(k as i128)?))
+                    } else {
+                        None
+                    }
+                }
+                IrOp::Mul(_, a, b) => {
+                    if let Some(k) = const_at(b).filter(|&k| k > 0) {
+                        let (iv, sc, bi) = resolve_affine(ops, defs, ivs, top, lo, set_by, a, def_idx, depth + 1)?;
+                        Some((iv, sc.checked_mul(k as i128)?, bi.checked_mul(k as i128)?))
+                    } else if let Some(k) = const_at(a).filter(|&k| k > 0) {
+                        let (iv, sc, bi) = resolve_affine(ops, defs, ivs, top, lo, set_by, b, def_idx, depth + 1)?;
+                        Some((iv, sc.checked_mul(k as i128)?, bi.checked_mul(k as i128)?))
+                    } else {
+                        None
+                    }
+                }
+                IrOp::Shl(_, a, sh) => {
+                    let s = const_at(sh).filter(|&s| (0..=30).contains(&s))?;
+                    let factor = 1i128 << s;
+                    let (iv, sc, bi) = resolve_affine(ops, defs, ivs, top, lo, set_by, a, def_idx, depth + 1)?;
+                    Some((iv, sc.checked_mul(factor)?, bi.checked_mul(factor)?))
+                }
+                _ => None,
+            }
+        }
+
+        let mut keys: Vec<(i64, i64, i64)> = Vec::new();
+        let mut hits: Vec<(usize, VReg, usize)> = Vec::new();
+        for mod_idx in lo..hi {
+            let (dst, dividend, m, is_unsigned) = match ops[mod_idx] {
+                IrOp::Mod(dst, dividend, m) => (dst, dividend, m, false),
+                IrOp::UMod(dst, dividend, m) => (dst, dividend, m, true),
+                _ => continue,
+            };
+            let Some(c) = const_at(m, mod_idx) else { continue };
+            if c <= 2 || c > i32::MAX as i64 || (c as u32).is_power_of_two() {
+                continue;
+            }
+            let Some((iv, scale, bias)) =
+                resolve_affine(ops, &defs, &ivs, &top, lo, &set_by, dividend, mod_idx, 0)
+            else {
+                continue;
+            };
+            let &(init_iv, step_iv, upd_k) = ivs.get(&iv).unwrap();
+            if mod_idx >= upd_k {
+                continue;
+            }
+            let Some(max_iv) = (init_iv as i128).checked_add((n as i128 - 1).checked_mul(step_iv as i128).unwrap_or(i128::MAX)) else {
+                continue;
+            };
+            let limit = if is_unsigned { u32::MAX as i128 } else { i32::MAX as i128 };
+            let Some(min_v) = (init_iv as i128).checked_mul(scale).and_then(|x| x.checked_add(bias)) else {
+                continue;
+            };
+            let Some(max_v) = max_iv.checked_mul(scale).and_then(|x| x.checked_add(bias)) else {
+                continue;
+            };
+            if min_v < 0 || max_iv > limit || max_v > limit {
+                continue;
+            }
+            let c128 = c as i128;
+            let init_rem = (min_v % c128) as i64;
+            let eff_step = (((step_iv as i128) * scale) % c128) as i64;
+            let key = (init_rem, eff_step, c);
+            let slot = if let Some(pos) = keys.iter().position(|&k| k == key) {
+                pos
+            } else if keys.len() < 2 {
+                keys.push(key);
+                keys.len() - 1
+            } else {
+                continue;
+            };
+            hits.push((mod_idx, dst, slot));
+        }
+        if hits.is_empty() {
+            continue;
+        }
+
+        let mut fresh = || {
+            let v = *next_vreg;
+            *next_vreg += 1;
+            v
+        };
+        let mut pre: Vec<IrOp> = Vec::new();
+        let mut latch: Vec<IrOp> = Vec::new();
+        let mut zero_v: Option<VReg> = None;
+        let mut one_v: Option<VReg> = None;
+        let mut rem_vregs: Vec<VReg> = Vec::with_capacity(keys.len());
+        for &(init_rem, eff_step, c) in &keys {
+            let rem = fresh();
+            pre.push(IrOp::LoadImm(rem, init_rem));
+            if eff_step == 1 {
+                let z = *zero_v.get_or_insert_with(|| {
+                    let v = fresh();
+                    pre.push(IrOp::LoadImm(v, 0));
+                    v
+                });
+                let o = *one_v.get_or_insert_with(|| {
+                    let v = fresh();
+                    pre.push(IrOp::LoadImm(v, 1));
+                    v
+                });
+                let mv = fresh();
+                pre.push(IrOp::LoadImm(mv, c));
+                let next_r = fresh();
+                latch.extend([
+                    IrOp::Add(next_r, rem, o),
+                    IrOp::Cmp(next_r, mv),
+                    IrOp::CondMove(next_r, z, Cond::Eq),
+                    IrOp::Copy(rem, next_r),
+                ]);
+            } else if eff_step > 1 {
+                let sv = fresh();
+                let mv = fresh();
+                pre.push(IrOp::LoadImm(sv, eff_step));
+                pre.push(IrOp::LoadImm(mv, c));
+                let next_r = fresh();
+                latch.extend([
+                    IrOp::Add(next_r, rem, sv),
+                    IrOp::UCmp(next_r, mv),
+                    IrOp::CondArith {
+                        dst: next_r,
+                        a: next_r,
+                        b: mv,
+                        cond: Cond::Uge,
+                        op: CondOp::Sub,
+                    },
+                    IrOp::Copy(rem, next_r),
+                ]);
+            }
+            rem_vregs.push(rem);
+        }
+        for &(mod_idx, dst, slot) in &hits {
+            ops[mod_idx] = IrOp::Copy(dst, rem_vregs[slot]);
+        }
+        if !latch.is_empty() {
+            ops.splice(e..e, latch);
+        }
+        ops.splice(h..h, pre);
+        return true;
+    }
+    false
+}
+
+
 /// An AND with a constant that keeps every bit its other operand may
 /// have set is that operand.  Which bits may be set is followed through
 /// constants, copies, ANDs, ORs and XORs, shifts by a constant, a byte of
@@ -9014,4 +9844,137 @@ mod tests {
         ];
         assert_eq!(thread_constant_tests(&kept), kept);
     }
+
+    #[test]
+    fn cyclic_mod_hoists_loop_mod_and_steps_with_wrap() {
+        use IrOp::*;
+        let ops = vec![
+            LoadImm(10, 0),
+            Copy(2, 10), // r = 0
+            Label(1),
+            Copy(11, 2),
+            LoadImm(12, 20),
+            Cmp(11, 12),
+            BranchCond(Cond::Ge, 2),
+            LoadImm(13, 0),
+            Copy(3, 13), // i = 0
+            Copy(14, 2), // r_inv = r
+            LoadImm(15, 1),
+            Label(3),
+            Copy(16, 3),
+            Cmp(16, 1), // i < m (vreg 1)
+            BranchCond(Cond::Ge, 4),
+            Copy(17, 3),
+            Add(18, 17, 14),
+            Mod(19, 18, 1),
+            Copy(20, 3),
+            Add(21, 20, 15),
+            Copy(3, 21),
+            Branch(3),
+            Label(4),
+            Copy(22, 2),
+            LoadImm(23, 1),
+            Add(24, 22, 23),
+            Copy(2, 24),
+            Branch(1),
+            Label(2),
+            Ret(Some(19)),
+        ];
+        let out = cyclic_mod(&ops);
+        let top_inner = out.iter().position(|op| *op == Label(3)).unwrap();
+        let back_inner = out.iter().position(|op| *op == Branch(3)).unwrap();
+        assert!(!out[top_inner..back_inner].iter().any(|op| matches!(op, Mod(..))), "{out:?}");
+        assert!(out[..top_inner].iter().any(|op| matches!(op, Mod(_, 14, 1))), "{out:?}");
+        assert!(out[top_inner..back_inner].iter().any(|op| matches!(op, CondMove(_, _, Cond::Eq))), "{out:?}");
+    }
+
+    #[test]
+    fn cyclic_mod_handles_umod_and_skips_pow2() {
+        use IrOp::*;
+        // `for (int i = 0; i < 256; i++) { a = (unsigned)i % 11; b = (unsigned)i % 8; }`
+        // with in-loop constant bound and divisor loads (before `hoist_from_hardware_loops`).
+        let ops = vec![
+            LoadImm(10, 0),
+            Copy(2, 10),
+            LoadImm(14, 1),
+            Label(1),
+            Copy(15, 2),
+            LoadImm(11, 256),
+            Cmp(15, 11),
+            BranchCond(Cond::Ge, 2),
+            Copy(16, 2),
+            LoadImm(12, 11),
+            UMod(17, 16, 12), // % 11 (in-loop const) -> hoisted & stepped
+            LoadImm(13, 8),
+            UMod(18, 16, 13), // % 8 -> skipped (pow2)
+            Add(19, 17, 18),
+            Copy(20, 2),
+            Add(21, 20, 14),
+            Copy(2, 21),
+            Branch(1),
+            Label(2),
+            Ret(Some(19)),
+        ];
+        let out = cyclic_mod(&ops);
+        let top = out.iter().position(|op| *op == Label(1)).unwrap();
+        let back = out.iter().position(|op| *op == Branch(1)).unwrap();
+        assert!(!out[top..back].iter().any(|op| matches!(op, UMod(_, _, 12))), "{out:?}");
+        assert!(out[top..back].iter().any(|op| matches!(op, UMod(_, _, 13))), "{out:?}");
+        assert!(out[top..back].iter().any(|op| matches!(op, CondMove(_, _, Cond::Eq))), "{out:?}");
+    }
+
+    #[test]
+    fn cyclic_mod_handles_hw_loop_unit_and_strided_divisors() {
+        use IrOp::*;
+        // `for (int i = 0; i < 1000; i++) { a = (i * 13 + 5) % 101; b = i % 9; }`
+        let ops = vec![
+            LoadImm(1, 0),
+            Copy(2, 1), // i = 0
+            LoadImm(3, 1),
+            HardwareLoop { count: 1000, end_label: 7 },
+            Copy(10, 2),
+            LoadImm(11, 13),
+            Mul(12, 10, 11),
+            LoadImm(13, 5),
+            Add(14, 12, 13),
+            LoadImm(15, 101),
+            Mod(16, 14, 15),
+            LoadImm(17, 9),
+            UMod(18, 10, 17),
+            Add(19, 16, 18),
+            Add(20, 10, 3),
+            Copy(2, 20),
+            Label(7),
+            Ret(Some(19)),
+        ];
+        let out = cyclic_mod(&ops);
+        let h = out.iter().position(|op| matches!(op, HardwareLoop { .. })).unwrap();
+        let e = out.iter().position(|op| *op == Label(7)).unwrap();
+        assert!(!out[h..e].iter().any(|op| matches!(op, Mod(..) | UMod(..))), "{out:?}");
+        assert!(out[..h].iter().any(|op| matches!(op, LoadImm(_, 5))), "{out:?}");
+        assert!(out[..h].iter().any(|op| matches!(op, LoadImm(_, 13))), "{out:?}");
+        assert!(
+            out[h..e].iter().any(|op| matches!(op, CondArith { cond: Cond::Uge, op: CondOp::Sub, .. })),
+            "{out:?}"
+        );
+        assert!(out[h..e].iter().any(|op| matches!(op, CondMove(_, _, Cond::Eq))), "{out:?}");
+
+        let overflow = vec![
+            LoadImm(1, 0),
+            Copy(2, 1),
+            LoadImm(3, 1),
+            HardwareLoop { count: 1000, end_label: 9 },
+            Copy(10, 2),
+            LoadImm(11, 3_000_000),
+            Mul(12, 10, 11),
+            LoadImm(15, 101),
+            Mod(16, 12, 15),
+            Add(20, 10, 3),
+            Copy(2, 20),
+            Label(9),
+            Ret(Some(16)),
+        ];
+        assert_eq!(cyclic_mod(&overflow), overflow);
+    }
+
 }

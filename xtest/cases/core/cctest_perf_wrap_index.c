@@ -5,7 +5,7 @@
 /* @expect 0x547f8e23 */
 /* @exp_ticks 0x14b6 */
 /* @sim_err 849 */
-/* @max_ticks 48819 */
+/* @max_ticks 26000 */
 /* @slow_without branch_arith */
 
 // A table read at an index that steps round it: the wrap is an if around

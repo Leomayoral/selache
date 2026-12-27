@@ -5,7 +5,7 @@
 /* @expect 0xc72fc1c9 */
 /* @exp_ticks 0x2734 */
 /* @sim_err 1606 */
-/* @max_ticks 101200 */
+/* @max_ticks 32700 */
 /* @slow_without zero_modify */
 /* @also_off one_stage,pair_passes */
 

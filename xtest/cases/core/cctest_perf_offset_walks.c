@@ -5,7 +5,7 @@
 /* @expect 0xd10ee023 */
 /* @exp_ticks 0xfc5 */
 /* @sim_err 646 */
-/* @max_ticks 37956 */
+/* @max_ticks 17200 */
 /* @slow_without offset_walks */
 /* @also_off address_regs */
 
