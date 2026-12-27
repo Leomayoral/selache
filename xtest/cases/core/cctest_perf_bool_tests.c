@@ -5,7 +5,7 @@
 /* @expect 0x30fcb333 */
 /* @exp_ticks 0x2bb6 */
 /* @sim_err 1791 */
-/* @max_ticks 121500 */
+/* @max_ticks 90000 */
 /* @slow_without bool_moves,direct_tests */
 
 /* A test of (_Bool)x branches on x, and one of a 64-bit comparison on

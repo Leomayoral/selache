@@ -2671,7 +2671,9 @@ pub fn conditional_arith(ops: &[IrOp]) -> Vec<IrOp> {
 fn conditional_arith_once(ops: &[IrOp]) -> Option<Vec<IrOp>> {
     let defs = def_counts(ops);
     let live = flags_live_out(ops);
+    let labels = label_positions(ops);
     let no_label = |a: usize, b: usize| !(a..b).any(|k| matches!(ops[k], IrOp::Label(_)));
+    let eq_only = |c: &Cond| matches!(c, Cond::Eq | Cond::Ne | Cond::NonZero);
     for (m, op) in ops.iter().enumerate() {
         let IrOp::CondMove(t, one, cond) = *op else { continue };
         if constant(&defs, one) != Some(1) || defs.get(&t) != Some(&2) {
@@ -2687,11 +2689,59 @@ fn conditional_arith_once(ops: &[IrOp]) -> Option<Vec<IrOp>> {
         if !zero || !no_label(i0 + 1, m + 1) {
             continue;
         }
-        // Its one reader, the sum.
+        // Its reader(s): either solely the sum `u`, or a zero-compare `c`
+        // (`Cmp(x, t)`/`Cmp(t, x)`) between `i0` and `m` followed by `u`
+        // (as produced by `bool_moves` for `(_Bool)x`).
         let readers: Vec<usize> = (0..ops.len())
             .filter(|&k| k != m && source_vregs(&ops[k]).contains(&t))
             .collect();
-        let [u] = readers[..] else { continue };
+        let (cmp_replace, u) = match readers[..] {
+            [u] => (None, u),
+            [c, u] if i0 < c && c < m && eq_only(&cond) && !live[m] => {
+                let x = match ops[c] {
+                    IrOp::Cmp(a, b) | IrOp::UCmp(a, b) if b == t && a != t => a,
+                    IrOp::Cmp(a, b) | IrOp::UCmp(a, b) if a == t && b != t => b,
+                    _ => continue,
+                };
+                // Verify every flag reader of `ops[c]` only checks Eq/Ne.
+                let mut ok = true;
+                for j in c + 1..m {
+                    match &ops[j] {
+                        IrOp::BranchCond(k, l) => {
+                            let at_target = labels.get(l).is_some_and(|&tgt| live[tgt]);
+                            if !eq_only(k) || at_target {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        IrOp::CondMove(_, _, k) | IrOp::CondArith { cond: k, .. } => {
+                            if !eq_only(k) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        IrOp::Label(_)
+                        | IrOp::Branch(_)
+                        | IrOp::JumpTable(..)
+                        | IrOp::HardwareLoop { .. }
+                        | IrOp::HardwareLoopReg { .. } => {
+                            ok = false;
+                            break;
+                        }
+                        other if op_writes_flags(other) => {
+                            ok = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                (Some((c, x)), u)
+            }
+            _ => continue,
+        };
         if u <= m || !no_label(m + 1, u + 1) {
             continue;
         }
@@ -2714,6 +2764,9 @@ fn conditional_arith_once(ops: &[IrOp]) -> Option<Vec<IrOp>> {
             continue;
         }
         let mut out = ops.to_vec();
+        if let Some((c, x)) = cmp_replace {
+            out[c] = IrOp::Test(x);
+        }
         out[i0] = IrOp::Copy(r, z);
         out[m] = IrOp::CondArith {
             dst: r,
@@ -2985,15 +3038,38 @@ pub fn flag_tests(ops: &[IrOp]) -> Vec<IrOp> {
             *read_counts.entry(v).or_default() += 1;
         }
     }
-    let is_zero = |v: VReg| zeros.contains(&v);
     let eq_only = |c: &Cond| matches!(c, Cond::Eq | Cond::Ne | Cond::NonZero);
+    let mut local_zero: HashSet<VReg> = HashSet::default();
     let mut out = ops.to_vec();
     for (c, op) in ops.iter().enumerate() {
+        let is_zero = |v: VReg| zeros.contains(&v) || local_zero.contains(&v);
         let x = match *op {
-            IrOp::Cmp(a, b) | IrOp::UCmp(a, b) if is_zero(b) => a,
-            IrOp::Cmp(a, b) | IrOp::UCmp(a, b) if is_zero(a) => b,
-            _ => continue,
+            IrOp::Cmp(a, b) | IrOp::UCmp(a, b) if is_zero(b) => Some(a),
+            IrOp::Cmp(a, b) | IrOp::UCmp(a, b) if is_zero(a) => Some(b),
+            _ => None,
         };
+        // Update block-local zero tracking for subsequent compares.
+        match *op {
+            IrOp::Label(_) | IrOp::HardwareLoop { .. } | IrOp::HardwareLoopReg { .. } => {
+                local_zero.clear();
+            }
+            IrOp::LoadImm(d, 0) => {
+                local_zero.insert(d);
+            }
+            IrOp::Copy(d, s) => {
+                if zeros.contains(&s) || local_zero.contains(&s) {
+                    local_zero.insert(d);
+                } else {
+                    local_zero.remove(&d);
+                }
+            }
+            _ => {
+                for d in dest_vregs(op) {
+                    local_zero.remove(&d);
+                }
+            }
+        }
+        let Some(x) = x else { continue };
         // A copy taken only to be compared: test what it was taken of,
         // and the copy goes.
         let reads = |v: VReg| read_counts.get(&v).copied().unwrap_or(0);
@@ -9013,5 +9089,55 @@ mod tests {
             IrOp::Ret(Some(9)),
         ];
         assert_eq!(thread_constant_tests(&kept), kept);
+    }
+
+    #[test]
+    fn conditional_arith_handles_bool_move_zero_compare() {
+        use IrOp::*;
+        let ops = vec![
+            LoadImm(10, 1),
+            LoadImm(20, 0),
+            Cmp(1, 20),
+            CondMove(20, 10, Cond::Ne),
+            Add(30, 2, 20),
+            Ret(Some(30)),
+        ];
+        let out = conditional_arith(&ops);
+        assert_eq!(
+            out,
+            vec![
+                LoadImm(10, 1),
+                Copy(30, 2),
+                Test(1),
+                CondArith { dst: 30, a: 30, b: 10, cond: Cond::Ne, op: CondOp::Add },
+                Ret(Some(30)),
+            ]
+        );
+        // Must NOT rewrite if an ordering branch also reads the Cmp's flags.
+        let unsafe_ops = vec![
+            LoadImm(10, 1),
+            LoadImm(20, 0),
+            Cmp(1, 20),
+            BranchCond(Cond::Lt, 9),
+            CondMove(20, 10, Cond::Ne),
+            Add(30, 2, 20),
+            Label(9),
+            Ret(Some(30)),
+        ];
+        assert_eq!(conditional_arith(&unsafe_ops), unsafe_ops);
+    }
+
+    #[test]
+    fn flag_tests_tracks_block_local_zero() {
+        use IrOp::*;
+        let ops = vec![
+            LoadImm(10, 1),
+            LoadImm(20, 0),
+            Cmp(1, 20),
+            CondMove(20, 10, Cond::Ne),
+            Ret(Some(20)),
+        ];
+        let out = flag_tests(&ops);
+        assert_eq!(out[2], Test(1), "{out:?}");
     }
 }
