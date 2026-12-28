@@ -12179,6 +12179,29 @@ fn rewrite_dest(mi: &MachInstr, old_dst: u32, new_dst: u32) -> Option<MachInstr>
                 value,
             }
         }
+        Instruction::ImmShift {
+            shift_type,
+            sub_op,
+            imm,
+            rn,
+            rx,
+            data_hi,
+            cond,
+        } if rn == old_dst
+            && cond == target::COND_TRUE
+            && !(shift_type == 3 && sub_op == 3)
+            && (sub_op & 0x8) == 0 =>
+        {
+            Instruction::ImmShift {
+                shift_type,
+                sub_op,
+                imm,
+                rn: new_dst,
+                rx,
+                data_hi,
+                cond,
+            }
+        }
         _ => return None,
     };
     Some(MachInstr {
@@ -16740,5 +16763,107 @@ mod tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn rename_loop_top_sources_renames_imm_shift_def() {
+        // Loop body modeled on `cctest_perf_const_table::mix`:
+        //   R1 = FEXT R0 BY 3:9; M4 = R1; R1 = R0 * R4 (SSI); R0 = DM(M4, I0); R0 = R1 + R0;
+        let mut labels = HashMap::default();
+        labels.insert(1, 6);
+        let instrs = vec![
+            MachInstr {
+                instr: Instruction::DoLoop {
+                    counter: encode::LoopCounter::Immediate(8),
+                    end_pc: 1,
+                },
+                reloc: None,
+            },
+            MachInstr {
+                instr: Instruction::ImmShift {
+                    shift_type: 1,
+                    sub_op: 0,
+                    imm: (3 & 0x3F) | ((9 & 0x3) << 6),
+                    rn: 1,
+                    rx: 0,
+                    data_hi: (9 >> 2) & 0x1F,
+                    cond: target::COND_TRUE,
+                },
+                reloc: None,
+            },
+            MachInstr { instr: Instruction::URegMove { dest: 0x24, src: 1 }, reloc: None },
+            MachInstr {
+                instr: Instruction::Compute {
+                    cond: target::COND_TRUE,
+                    compute: ComputeOp::Mul(selinstr::encode::MulOp::Fix {
+                        dst: selinstr::encode::MulDst::Reg(1),
+                        acc: selinstr::encode::MulAcc::None,
+                        m: selinstr::encode::MulMod::SSI,
+                        rx: 0,
+                        ry: 4,
+                    }),
+                },
+                reloc: None,
+            },
+            MachInstr {
+                instr: Instruction::UregDagMove {
+                    pm: false,
+                    write: false,
+                    ureg: 0,
+                    i_reg: 0,
+                    m_reg: 4,
+                    cond: target::COND_TRUE,
+                    compute: None,
+                    post_modify: false,
+                    lw: false,
+                },
+                reloc: None,
+            },
+            MachInstr {
+                instr: Instruction::Compute {
+                    cond: target::COND_TRUE,
+                    compute: ComputeOp::Alu(AluOp::Add { rn: 0, rx: 1, ry: 0 }),
+                },
+                reloc: None,
+            },
+            MachInstr { instr: Instruction::Nop, reloc: None },
+        ];
+        let out = rename_loop_top_sources(&instrs, &labels, &[8, 9], &[]);
+        assert!(
+            matches!(out[1].instr, Instruction::ImmShift { rn: 8, rx: 0, .. }),
+            "expected FEXT destination renamed to R8: {:?}",
+            out[1].instr
+        );
+        assert_eq!(out[2].instr, Instruction::URegMove { dest: 0x24, src: 8 });
+        assert!(
+            stale_top_loads_in(&out[1..6], LOOP_TOP).is_empty(),
+            "expected stale loop-top load eliminated after rename"
+        );
+        let or_shift = MachInstr {
+            instr: Instruction::ImmShift {
+                shift_type: 0,
+                sub_op: 8,
+                imm: 5,
+                rn: 1,
+                rx: 0,
+                data_hi: 0,
+                cond: target::COND_TRUE,
+            },
+            reloc: None,
+        };
+        assert!(rewrite_dest(&or_shift, 1, 8).is_none());
+        let btst = MachInstr {
+            instr: Instruction::ImmShift {
+                shift_type: 3,
+                sub_op: 3,
+                imm: 5,
+                rn: 1,
+                rx: 0,
+                data_hi: 0,
+                cond: target::COND_TRUE,
+            },
+            reloc: None,
+        };
+        assert!(rewrite_dest(&btst, 1, 8).is_none());
     }
 }
